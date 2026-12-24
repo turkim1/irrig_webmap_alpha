@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Irrigation results</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<style>
+  body{margin:0;display:flex;flex-direction:column;height:100vh;font:14px system-ui,sans-serif}
+  header{padding:8px 12px;display:flex;gap:16px;flex-wrap:wrap;align-items:center;border-bottom:1px solid #ccc}
+  main{flex:1;display:flex;min-height:0}
+  #map{flex:1}
+  #panel{width:46%;overflow:auto;padding:0 12px;border-left:1px solid #ccc;display:none}
+  #legend i{display:inline-block;width:12px;height:12px;margin:0 4px 0 10px}
+</style></head><body>
+<header>
+  <label>Site and year <select id="year"></select></label>
+  <label>Run <select id="run"></select></label>
+  <label>Colour by <select id="mode"><option value="irr">irrigation class (season)</option><option value="crop">predicted crop</option></select></label>
+  <label>Irrigation events: probability at least <select id="thr"></select></label>
+  <span id="legend"></span><b>Unvalidated: no field ground truth</b>
+</header>
+<main><div id="map"></div><div id="panel"><h3 id="title"></h3><p id="info"></p><p id="cell"></p><p id="dates"></p><label>Orbit <select id="orbit"></select></label><div id="chart"></div></div></main>
+<script>
+const RUNS = [{"run": "poitevin_2025_tol6d_v2_cum100-50", "key": "poitevin_2025", "series": "poitevin_2025_tol6d", "site": "poitevin", "year": "2025", "label": "tol 6d, v2_cum100-50", "n_pred": 3968}, {"run": "poitevin_2025_tol6d_v2_cum200-100", "key": "poitevin_2025", "series": "poitevin_2025_tol6d", "site": "poitevin", "year": "2025", "label": "tol 6d, v2_cum200-100", "n_pred": 0}];
+const $ = id => document.getElementById(id);
+const COLORS = {
+  irr: {"Irrigated":"#1f78b4", "Not irrigated":"#e6a23c", "Not classified":"#b0b0b0"},
+  crop: {"Maize":"#f2c200", "Sunflower":"#e8601c", "Other vegetation":"#4daf4a", "No crop prediction":"#b0b0b0"}
+};
+const map = L.map("map", {preferCanvas:true}).setView([46.3, 0], 8);
+const esri = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {attribution:"Esri, Maxar, Earthstar Geographics"});
+const light = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png", {attribution:"© OpenStreetMap contributors © CARTO"}).addTo(map);
+L.control.layers({"Light": light, "Satellite": esri}).addTo(map);
+let layer, selected, fitted, series;
+// same colours as the static event report
+const eventColor = v => v >= 100 ? "#1f77d4" : v >= 75 ? "#2ca89a" : v >= 50 ? "#f2d200" : v >= 25 ? "#d62728" : "#888";
+const addDays = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
+
+const run = () => RUNS.find(r => r.run === $("run").value);
+const category = p => $("mode").value === "crop" ? (p.xgb_crop || "No crop prediction")
+  : p.irr_pred == null ? "Not classified" : p.irr_pred == 1 ? "Irrigated" : "Not irrigated";
+const style = f => ({fillColor: COLORS[$("mode").value][category(f.properties)] || "#b0b0b0",
+  fillOpacity:.75, color:"#333", weight:.6, dashArray: f.properties.qual_flag == 1 ? "3 3" : null});
+
+function load(src){
+  const s = document.createElement("script");
+  s.src = src;
+  s.onload = () => s.remove();
+  s.onerror = () => { s.remove(); $("info").textContent = "No data file: " + src; };
+  document.body.appendChild(s);
+}
+function restyle(){
+  if (layer) layer.setStyle(style);
+  $("legend").innerHTML = Object.entries(COLORS[$("mode").value])
+    .map(([k,c]) => `<i style="background:${c}"></i>${k}`).join("") + " (dashed outline: quality flag)";
+  if ($("mode").value === "irr" && run().n_pred === 0) $("legend").innerHTML += " <b>This run has no irrigation predictions.</b>";
+}
+function onParcels(geojson){
+  if (layer) layer.remove();
+  layer = L.geoJSON(geojson, {style, onEachFeature: (f, l) => l.on("click", () => select(f.properties))}).addTo(map);
+  if (fitted !== run().key) { map.fitBounds(layer.getBounds()); fitted = run().key; }
+  restyle();
+}
+function loadRun(){
+  selected = null;
+  $("panel").style.display = "none";
+  map.invalidateSize();
+  restyle();
+  load(`data/${run().run}.js`);
+}
+function select(p){
+  selected = p;
+  $("panel").style.display = "block";
+  map.invalidateSize();
+  $("cell").textContent = $("dates").textContent = "";
+  $("title").textContent = "Parcel " + p.id;
+  Plotly.purge("chart");  // emptying the div by hand stops the next chart from drawing
+  const irr = p.irr_pred == null ? "not classified" : p.irr_pred == 1 ? "irrigated" : "not irrigated";
+  $("info").innerHTML = `Area: ${p.surf_parc} ha<br>Predicted crop: ${p.xgb_crop || "none"}<br>
+    Season class: ${irr}<br>Model probability of irrigated (season): ${p.irr_pct == null ? "none" : p.irr_pct + " %"}<br>
+    Cumulated score: ${p.cumul == null ? "none" : Math.round(p.cumul)}<br>
+    Quality flag: ${p.qual_flag == null ? "none" : p.qual_flag}${p.reason ? "<br>Reason: " + p.reason : ""}`;
+  series = null;
+  $("orbit").length = 0;
+  load(`data/${run().series}/${p.id}.js`);
+}
+function onSeries(s){
+  if (!selected || s.id !== selected.id) return;  // a later click won
+  series = s;
+  $("orbit").length = 0;
+  Object.keys(s.s1).forEach(o => $("orbit").add(new Option(o, o)));
+  draw();
+}
+function draw(){
+  if (!series) return;
+  const s = series, o = s.s1[$("orbit").value], thr = +$("thr").value;
+  const year = run().year, start = `${year}-05-01`, end = `${year}-09-30`;
+  // event date -> highest threshold it reached
+  const top = {};
+  [10,25,33,50,66,75,100].filter(t => t >= thr).forEach(t =>
+    (selected["d" + t] || "").split(";").filter(Boolean).forEach(d => top[d] = t));
+  const events = Object.entries(top).sort();
+  const line = (x, y, name, color, axis, extra) => ({x, y, name, yaxis: axis, mode:"lines+markers",
+    marker:{size:4}, line:{width:1.3, color}, ...extra});
+  const traces = [];
+  if (s.ndvi) traces.push(line(s.ndvi.d, s.ndvi.v, "NDVI (observed)", "#2e8b2e", "y"));
+  ["vv","vh"].forEach((band, row) => {
+    const axis = "y" + (row + 2), first = row === 0;
+    if (o.cell) traces.push(line(o.cell.d, o.cell[band], "bare soil of cell", "#b39ddb", axis,
+      {legendgroup:"cell", showlegend:first, text:o.cell.src.map(v => v === "own" ? "own cell" : "filled from neighbours")}));
+    traces.push(line(o.d, o[band], "raw signal", "#e07b00", axis, {legendgroup:"raw", showlegend:first, opacity:.6}));
+    const c = o.corr[band];
+    if (!c) return;
+    traces.push(line(c.d, c.v, "corrected signal", "#1f77b4", axis, {legendgroup:"corr", showlegend:first}));
+    const marks = Object.entries(o.score[band.toUpperCase()] || {}).filter(([d]) => c.d.includes(d));
+    if (marks.length) traces.push({x:marks.map(m => m[0]), y:marks.map(m => c.v[c.d.indexOf(m[0])]), yaxis:axis,
+      name:"score", mode:"markers", showlegend:false, text:marks.map(m => "score " + m[1]),
+      marker:{size:11, color:marks.map(m => eventColor(m[1])), line:{width:1, color:"#000"}}});
+  });
+  if (s.prob) {
+    traces.push(line(s.prob.d, s.prob.v, "daily probability", "#000", "y4", {mode:"lines"}));
+    const hit = events.filter(([d]) => s.prob.d.includes(d));
+    traces.push({x:hit.map(e => e[0]), y:hit.map(e => s.prob.v[s.prob.d.indexOf(e[0])]), yaxis:"y4", mode:"markers",
+      name:"event", showlegend:false, marker:{size:9, color:hit.map(e => eventColor(e[1])), line:{width:1, color:"#000"}}});
+  }
+  if (s.rain) traces.push({type:"bar", x:s.rain.d, y:s.rain.v, yaxis:"y5", name:"rain", marker:{color:"#1f77b4"}});
+
+  const band = (x0, x1, fillcolor) => ({type:"rect", x0, x1, yref:"paper", y0:0, y1:1, fillcolor, line:{width:0}, layer:"below"});
+  const shapes = [band(start, `${year}-06-01`, "rgba(128,128,128,.18)")];
+  if (s.rain) s.rain.d.forEach((d, i) => { if (s.rain.v[i] > 5) shapes.push(band(d, addDays(d, 2), "rgba(31,119,180,.08)")); });
+  events.forEach(([d, t]) => shapes.push({type:"line", x0:d, x1:d, yref:"paper", y0:0, y1:1, line:{color:eventColor(t), width:1.5}}));
+  [25,50,75,100].forEach(t => shapes.push({type:"line", xref:"paper", x0:0, x1:1, yref:"y4", y0:t, y1:t, line:{color:eventColor(t), width:1, dash:"dot"}}));
+
+  $("cell").textContent = `SAFRAN cell ${s.cell ?? "unknown"}. Circles: score (red 25, yellow 50, teal 75, blue 100). Blue shading: 2 days after rain > 5 mm. Grey: before scoring starts.`;
+  $("dates").textContent = events.length ? "Events: " + events.map(([d, t]) => `${d} (${t} %)`).join(", ")
+    : `No event at ${thr} % or more.`;
+  const axis = (title, domain, extra) => ({title:{text:title}, domain, ...extra});
+  Plotly.react("chart", traces, {
+    height:900, margin:{l:50, r:10, t:30, b:30}, legend:{orientation:"h", y:1.05}, shapes,
+    xaxis:{anchor:"y5", range:[start, end]},
+    yaxis:axis("NDVI", [.84, 1]),
+    yaxis2:axis("VV (dB)", [.59, .81]),
+    yaxis3:axis("VH (dB)", [.34, .56]),
+    yaxis4:axis("Probability (%)", [.15, .31], {range:[0, 105]}),
+    yaxis5:axis("Rain (mm)", [0, .12])
+  }, {responsive:true});
+}
+
+for (const key of [...new Set(RUNS.map(r => r.key))]) {
+  const r = RUNS.find(x => x.key === key);
+  $("year").add(new Option(`${r.site} ${r.year}`, key));
+}
+function fillRuns(){
+  $("run").length = 0;
+  RUNS.filter(r => r.key === $("year").value).forEach(r => $("run").add(new Option(r.label, r.run)));
+  loadRun();
+}
+[10,25,33,50,66,75,100].forEach(t => $("thr").add(new Option(t + " %", t)));
+$("thr").value = 25;
+$("year").onchange = fillRuns;
+$("run").onchange = loadRun;
+$("mode").onchange = restyle;
+$("thr").onchange = draw;
+$("orbit").onchange = draw;
+fillRuns();
+</script></body></html>
